@@ -52,6 +52,7 @@ pub(super) fn read(text: &str) -> Vec<Runs> {
         phpunit,
         ctest,
         bun,
+        dart,
     ];
     tools.iter().filter_map(|t| t(&lines)).collect()
 }
@@ -963,6 +964,77 @@ fn bun(lines: &[&str]) -> Option<Runs> {
                 file = None;
             }
         }
+    }
+    if !names_ok {
+        out.failed.clear();
+    }
+    found.then_some(out)
+}
+
+/// ```text
+/// 00:00 +2 ~1 -2: Some tests failed.
+///
+/// Failing tests:
+///   test/cart_test.dart: cart adds
+///   test/shop_test.dart: fails twice
+/// ```
+fn dart(lines: &[&str]) -> Option<Runs> {
+    let sum = re!(
+        r"^(?:\d{2,}:\d{2} )?\+(\d+)(?: ~(\d+))?(?: -(\d+))?: (Some tests failed\.|All tests passed!|All tests skipped\.)$"
+    );
+    let mut out = Runs::default();
+    let (mut found, mut names_ok) = (false, true);
+    let mut i = 0;
+    while i < lines.len() {
+        let Some(c) = sum.captures(lines[i].trim_end()) else {
+            i += 1;
+            continue;
+        };
+        let passed: u32 = c[1].parse().ok()?;
+        let skipped: u32 = c.get(2).map_or(Some(0), |m| m.as_str().parse().ok())?;
+        let broken: u32 = c.get(3).map_or(Some(0), |m| m.as_str().parse().ok())?;
+        let failed_run = &c[4] == "Some tests failed.";
+        if !failed_run && broken > 0 {
+            i += 1;
+            continue;
+        }
+        found = true;
+        out.passed = out.passed.saturating_add(passed);
+        out.skipped = out.skipped.saturating_add(skipped);
+        out.broken = out.broken.saturating_add(broken);
+        i += 1;
+        if !failed_run {
+            continue;
+        }
+        while lines.get(i).is_some_and(|l| l.trim().is_empty()) {
+            i += 1;
+        }
+        let mut here = vec![];
+        if lines.get(i).is_some_and(|l| l.trim_end() == "Failing tests:") {
+            i += 1;
+            while let Some(entry) = lines.get(i).and_then(|l| l.strip_prefix("  ")) {
+                i += 1;
+                let Some((file, name)) = entry.split_once(": ") else {
+                    names_ok = false;
+                    continue;
+                };
+                let name = name.trim_end();
+                let load_error = name.strip_prefix("loading ").is_some_and(|p| {
+                    p == file || p.ends_with(&format!("/{file}")) || p.ends_with(&format!("\\{file}"))
+                });
+                if !file.ends_with(".dart")
+                    || name.is_empty()
+                    || load_error
+                    || name.ends_with(" (did not complete)")
+                {
+                    names_ok = false;
+                    continue;
+                }
+                here.push(format!("{file} > {name}"));
+            }
+        }
+        names_ok &= broken > 0 && here.len() == broken as usize;
+        out.failed.append(&mut here);
     }
     if !names_ok {
         out.failed.clear();
@@ -2089,6 +2161,170 @@ bun test v1.2.14 (6a363a38)
 Ran 3 tests across 2 files. [25.00ms]
 ";
         reads(gha_and_summary, 1, 2, 0, &["test/my cart.test.js > adds", "test/snap.test.ts > matches"]);
+    }
+
+    #[test]
+    fn dart() {
+        // Dart 3.14.0 (package:test 1.32.0): two files, skipped test, colon in name,
+        // and one test that fails twice with two interleaved `[E]` lines.
+        let text = "\
+00:00 +0: loading test/cart_test.dart
+00:00 +0: test/shop_test.dart: prices
+00:00 +1: test/cart_test.dart: ok
+00:00 +2: test/shop_test.dart: fails twice
+00:00 +2: test/cart_test.dart: later
+  Skip: not yet
+00:00 +2 ~1: test/shop_test.dart: fails twice
+00:00 +2 ~1 -1: test/cart_test.dart: cart adds: with colon
+00:00 +2 ~1 -2: test/shop_test.dart: fails twice [E]
+  Expected: <2>
+    Actual: <1>
+  
+  package:matcher           expect
+  test/shop_test.dart 11:5  main.<fn>
+  
+00:00 +2 ~1 -2: test/cart_test.dart: cart adds: with colon [E]
+  Expected: <2>
+    Actual: <1>
+  
+  package:matcher           expect
+  test/cart_test.dart 12:7  main.<fn>.<fn>
+  
+00:00 +2 ~1 -2: test/shop_test.dart: fails twice [E]
+  teardown boom
+  package:matcher          fail
+  test/shop_test.dart 9:7  main.<fn>.<fn>
+  
+00:00 +2 ~1 -2: Some tests failed.
+
+Failing tests:
+  test/cart_test.dart: cart adds: with colon
+  test/shop_test.dart: fails twice
+
+Consider enabling the flag chain-stack-traces to receive more detailed exceptions.
+For example, 'dart test --chain-stack-traces'.
+";
+        let names = ["test/cart_test.dart > cart adds: with colon", "test/shop_test.dart > fails twice"];
+        reads(text, 2, 2, 1, &names);
+        all_or_none(text, "  test/shop_test.dart: fails twice\n");
+
+        // Flutter 3.50.0 writes absolute paths in `Failing tests:`; `without_root` strips the project root.
+        let flutter = "\
+00:00 +0: loading /w/test/cart_test.dart
+00:00 +2 ~1 -2: /w/test/shop_test.dart: fails twice [E]
+  Expected: <2>
+    Actual: <1>
+  
+  package:matcher                                     expect
+  package:flutter_test/src/widget_tester.dart 473:18  expect
+  test/shop_test.dart 11:5                            main.<fn>
+  
+00:00 +2 ~1 -2: Some tests failed.
+
+Failing tests:
+  /w/test/cart_test.dart: cart adds: with colon
+  /w/test/shop_test.dart: fails twice
+";
+        reads(&without_root(flutter, "/w".as_ref()), 2, 2, 1, &names);
+
+        // Without the timestamp prefix, as in package:test's own expanded reporter output.
+        let untimed = "\
++0: loading test.dart
++0 -1: failure 1 [E]
+  oh no
++1 -2: failure 2 [E]
+  oh no
++2 -2: Some tests failed.
+
+Failing tests:
+  test.dart: failure 1
+  test.dart: failure 2
+";
+        reads(untimed, 2, 2, 0, &["test.dart > failure 1", "test.dart > failure 2"]);
+
+        // Older versions and `-r compact` omit `Failing tests:` (compact also pads trailing spaces).
+        let no_list = "\
+00:00 +2 ~1 -2: test/cart_test.dart: cart adds: with colon [E]   
+  Expected: <2>
+    Actual: <1>
+00:00 +2 ~1 -2: Some tests failed.   
+
+Consider enabling the flag chain-stack-traces to receive more detailed exceptions.
+";
+        reads(no_list, 2, 2, 1, &[]);
+
+        // All passing (with and without skipped), all skipped, and empty suite.
+        let ok = read(true, "00:00 +0: loading test/pass_only_test.dart\n00:00 +1 ~1: All tests passed!\n");
+        assert_eq!((ok.failed.len(), numbers(&ok)), (0, [Some(1), None, Some(1)]));
+        let ok_plain = read(true, "00:00 +3: All tests passed!\n");
+        assert_eq!((ok_plain.failed.len(), numbers(&ok_plain)), (0, [Some(3), None, Some(0)]));
+        let all_skip =
+            read(true, "00:00 +0: loading test/all_skip_test.dart\n00:00 +0 ~1: All tests skipped.\n");
+        assert_eq!((all_skip.failed.len(), numbers(&all_skip)), (0, [Some(0), None, Some(1)]));
+        let empty =
+            read(false, "00:00 +0: loading test/empty_test.dart\nNo tests ran.\nNo tests were found.\n");
+        assert_eq!((empty.failed.len(), numbers(&empty)), (0, [None, None, None]));
+
+        // A file that fails to compile lists `loading <path>` as the failure: give counts and no names.
+        let compile_err = "\
+00:00 +0: loading test/broken_compile_test.dart
+00:00 +0 -1: loading test/broken_compile_test.dart [E]
+  Failed to load \"test/broken_compile_test.dart\":
+  test/broken_compile_test.dart:3:3: Error: Method not found: 'undefinedFunction'.
+00:00 +0 -1: Some tests failed.
+
+Failing tests:
+  test/broken_compile_test.dart: loading test/broken_compile_test.dart
+";
+        reads(compile_err, 0, 1, 0, &[]);
+
+        let mixed_compile_err = "\
+00:00 +1 ~1 -2: Some tests failed.
+
+Failing tests:
+  test/broken_compile_test.dart: loading test/broken_compile_test.dart
+  test/cart_test.dart: cart adds: with colon
+";
+        reads(mixed_compile_err, 1, 2, 1, &[]);
+
+        // More than 5 failures: package:test truncates `Failing tests:` with `... and N more`.
+        let truncated = "\
+00:00 +0 -6: Some tests failed.
+
+Failing tests:
+  test/six_fail_test.dart: fail 1
+  test/six_fail_test.dart: fail 2
+  test/six_fail_test.dart: fail 3
+  test/six_fail_test.dart: fail 4
+  ... and 2 more
+";
+        reads(truncated, 0, 6, 0, &[]);
+
+        // Two failing tests with the same name in one file are both kept.
+        let dup = "\
+00:00 +0 -2: Some tests failed.
+
+Failing tests:
+  test/dup_test.dart: same
+  test/dup_test.dart: same
+";
+        reads(dup, 0, 2, 0, &["test/dup_test.dart > same", "test/dup_test.dart > same (time 2)"]);
+
+        // `setUpAll` failure has a file and hook name; an incomplete test does not fit.
+        let setup_all = "\
+00:00 +0 -1: Some tests failed.
+
+Failing tests:
+  test/setup_fail_test.dart: (setUpAll)
+";
+        reads(setup_all, 0, 1, 0, &["test/setup_fail_test.dart > (setUpAll)"]);
+        let did_not_complete = "\
+00:00 +0 -1: Some tests failed.
+
+Failing tests:
+  test/hang_test.dart: hung (did not complete)
+";
+        reads(did_not_complete, 0, 1, 0, &[]);
     }
 
     #[test]

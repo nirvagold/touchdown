@@ -4,6 +4,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com), and versions 
 
 ## Unreleased
 
+- Failed tests of Dart and Flutter (`dart test` and `flutter test`) are counted and shown by name with their file, also to the model, and `touchdown ref` can compare them with those that failed before. Skipped tests are counted too, and runs without a `Failing tests:` summary or with a file that failed to load give counts without names. Thanks to @nirvagold
 - Touchdown recognises the tests of Elm projects (an `elm.json` at the top, with a file ending in `.elm` under `tests`) and runs `node_modules/.bin/elm-test` when it exists, otherwise `elm-test`. Thanks to @flaviomartil
 - Touchdown recognises the tests of Clojure projects with Leiningen (a file `project.clj` and at least one file ending in `_test.clj` or `_test.cljc` in `test` or a folder below it) and runs `lein test`. Thanks to @wadeio
 - The code map finds types, constants and functions in Gleam files. Thanks to @SuNeK9
